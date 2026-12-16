@@ -37,60 +37,210 @@ fi
 
 nvidia_driver_selected=0
 if gpu_has_vendor nvidia "$GPU_VENDORS"; then
-    header_packages=()
-    for kernel in linux linux-zen linux-lts; do
-        if package_installed "$kernel"; then
-            header_packages+=("${kernel}-headers")
+    nvidia_gpu_entries=()
+    nvidia_pci_ids=()
+    nvidia_models=()
+    nvidia_archs=()
+    nvidia_supports=()
+    overall_support=""
+
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        nvidia_gpu_entries+=("$entry")
+    done < <(detect_nvidia_gpus "$GPU_INFO")
+
+    for entry in "${nvidia_gpu_entries[@]}"; do
+        IFS='|' read -r pci_id model <<<"$entry"
+        arch="$(classify_nvidia_architecture "$pci_id" "$model")"
+        support="$(nvidia_architecture_support "$arch")"
+        nvidia_pci_ids+=("$pci_id")
+        nvidia_models+=("$model")
+        nvidia_archs+=("$arch")
+        nvidia_supports+=("$support")
+
+        if [[ -z "$overall_support" ]]; then
+            overall_support="$support"
+        elif [[ "$overall_support" != "$support" ]]; then
+            overall_support="mixed"
         fi
     done
-    if ((${#header_packages[@]} == 0)); then
-        header_packages=(linux-headers)
+    [[ -n "$overall_support" ]] || overall_support="unknown"
+
+    installed_kernels=()
+    while IFS= read -r kernel; do
+        [[ -n "$kernel" ]] && installed_kernels+=("$kernel")
+    done < <(detect_installed_kernels)
+
+    header_kernels=("${installed_kernels[@]}")
+    if ((${#header_kernels[@]} == 0)); then
+        header_kernels=(linux)
+        if ((!DRY_RUN)); then
+            log WARN "No installed Arch kernel package was detected; defaulting header validation to linux-headers."
+        fi
     fi
 
-    nvidia_module_package=""
-    if package_installed nvidia-open-dkms; then
-        nvidia_module_package=nvidia-open-dkms
-        log INFO "Keeping the already-installed open NVIDIA driver (nvidia-open-dkms)."
-    elif package_installed nvidia-dkms; then
-        nvidia_module_package=nvidia-dkms
-        log INFO "Keeping the already-installed NVIDIA driver (nvidia-dkms)."
-    elif package_installed nvidia; then
-        nvidia_module_package=nvidia
-        log INFO "Keeping the already-installed NVIDIA driver (nvidia); it will not be replaced automatically."
-        if package_installed linux-zen; then
-            log WARN "The nvidia package is built for the linux kernel. If you boot linux-zen, install nvidia-dkms instead so a matching module is available."
+    installed_driver="$(detect_installed_nvidia_driver || true)"
+    plan="$(select_nvidia_driver_plan "$overall_support" "$installed_driver" "${installed_kernels[@]}")"
+    IFS='|' read -r nvidia_action nvidia_module_package nvidia_reason <<<"$plan"
+
+    # Warn about kernel or architecture mismatches when preserving an existing driver.
+    if [[ "$nvidia_action" == "keep" ]]; then
+        case "$nvidia_module_package" in
+            nvidia-open|nvidia)
+                if ((${#installed_kernels[@]} > 1)) ||
+                    { ((${#installed_kernels[@]} == 1)) && [[ "${installed_kernels[0]}" != "linux" ]]; }; then
+                    log WARN "The $nvidia_module_package package is built for the standard linux kernel only. For linux-zen or multiple kernels, switch manually to nvidia-open-dkms (Turing+) or a matching DKMS driver."
+                fi
+                ;;
+            nvidia-open-lts|nvidia-lts)
+                if ((${#installed_kernels[@]} > 1)) ||
+                    { ((${#installed_kernels[@]} == 1)) && [[ "${installed_kernels[0]}" != "linux-lts" ]]; }; then
+                    log WARN "The $nvidia_module_package package is built for linux-lts only. For additional kernels, switch manually to a DKMS driver."
+                fi
+                ;;
+        esac
+        if [[ "$nvidia_module_package" == nvidia-open* &&
+            "$overall_support" != "open_supported" &&
+            "$overall_support" != "unknown" ]]; then
+            log WARN "Existing driver $nvidia_module_package may not support the detected older NVIDIA GPU generation; leaving it untouched."
         fi
-    elif package_available nvidia-open-dkms; then
-        nvidia_module_package=nvidia-open-dkms
-        log INFO "Selected the open NVIDIA kernel module (nvidia-open-dkms)."
-        log INFO "If your NVIDIA GPU is older than Turing (for example GTX 10-series), use nvidia-dkms instead."
-    elif package_available nvidia-dkms; then
-        nvidia_module_package=nvidia-dkms
-        log INFO "Selected the standard NVIDIA kernel module (nvidia-dkms)."
+    fi
+
+    headers_status="not required (prebuilt kernel module)"
+    nvidia_packages=()
+    if [[ "$nvidia_action" == "install" || "$nvidia_action" == "keep" ]]; then
+        if nvidia_driver_is_dkms "$nvidia_module_package"; then
+            if validate_kernel_headers "${header_kernels[@]}"; then
+                headers_status="${NVIDIA_VALID_HEADERS[*]} (validated)"
+            else
+                headers_status="missing: ${NVIDIA_MISSING_HEADERS[*]}"
+                if [[ "$nvidia_action" == "install" ]]; then
+                    log ERROR "Required kernel headers are unavailable for DKMS: ${NVIDIA_MISSING_HEADERS[*]}"
+                    nvidia_action="blocked_headers"
+                    nvidia_reason="DKMS requires matching kernel headers for every installed kernel; install or enable repositories providing ${NVIDIA_MISSING_HEADERS[*]}."
+                else
+                    log WARN "Missing kernel headers for installed DKMS driver ($nvidia_module_package): ${NVIDIA_MISSING_HEADERS[*]}"
+                fi
+            fi
+        fi
+    fi
+
+    if [[ "$nvidia_action" == "install" || "$nvidia_action" == "keep" ]]; then
+        if nvidia_driver_is_legacy_aur "$nvidia_module_package"; then
+            if [[ "$nvidia_action" == "install" ]]; then
+                nvidia_packages+=(dkms "${NVIDIA_VALID_HEADERS[@]}" "$nvidia_module_package")
+                utils_pkg="${nvidia_module_package%-dkms}-utils"
+                settings_pkg="${nvidia_module_package%-dkms}-settings"
+                lib32_utils_pkg="lib32-${utils_pkg}"
+                if package_available "$utils_pkg"; then
+                    nvidia_packages+=("$utils_pkg")
+                fi
+                if package_available "$settings_pkg"; then
+                    nvidia_packages+=("$settings_pkg")
+                fi
+                if ((HYBRID)); then
+                    nvidia_packages+=(nvidia-prime)
+                fi
+                if multilib_enabled && package_available "$lib32_utils_pkg"; then
+                    nvidia_packages+=("$lib32_utils_pkg")
+                fi
+            else
+                # Preserve legacy AUR userspace packages without pulling conflicting 590+ nvidia-utils.
+                nvidia_packages+=(dkms "${NVIDIA_VALID_HEADERS[@]}")
+            fi
+        elif nvidia_driver_is_dkms "$nvidia_module_package"; then
+            nvidia_packages+=(dkms "${NVIDIA_VALID_HEADERS[@]}" "$nvidia_module_package" nvidia-utils nvidia-settings)
+            if ((HYBRID)); then
+                nvidia_packages+=(nvidia-prime)
+            fi
+            if multilib_enabled; then
+                nvidia_packages+=(lib32-nvidia-utils)
+            else
+                log WARN "Multilib is disabled; skipping 32-bit NVIDIA libraries."
+            fi
+        else
+            nvidia_packages+=("$nvidia_module_package" nvidia-utils nvidia-settings)
+            if ((HYBRID)); then
+                nvidia_packages+=(nvidia-prime)
+            fi
+            if multilib_enabled; then
+                nvidia_packages+=(lib32-nvidia-utils)
+            else
+                log WARN "Multilib is disabled; skipping 32-bit NVIDIA libraries."
+            fi
+        fi
+    fi
+
+    # Display the detected hardware and selected NVIDIA driver plan before installing.
+    section "NVIDIA GPU detection and driver plan"
+    if ((${#nvidia_gpu_entries[@]})); then
+        for i in "${!nvidia_gpu_entries[@]}"; do
+            arch_label="$(nvidia_architecture_label "${nvidia_archs[$i]}")"
+            printf '  GPU:              %s [%s] (%s)\n' \
+                "${nvidia_models[$i]}" "${nvidia_pci_ids[$i]}" "$arch_label"
+        done
     else
-        log WARN "No supported NVIDIA DKMS package was found in the enabled repositories."
+        printf '  GPU:              Unknown NVIDIA GPU [unknown] (Unknown)\n'
+    fi
+    if ((${#installed_kernels[@]})); then
+        printf '  Installed kernel: %s\n' "${installed_kernels[*]}"
+    else
+        printf '  Installed kernel: none detected (defaulting to %s)\n' "${header_kernels[*]}"
+    fi
+    printf '  Existing driver:  %s\n' "${installed_driver:-none}"
+    printf '  Selected driver:  %s\n' "${nvidia_module_package:-none}"
+    printf '  Action:           %s\n' "$nvidia_action"
+    if [[ "$nvidia_action" == "install" || "$nvidia_action" == "keep" || "$nvidia_action" == "blocked_headers" ]]; then
+        printf '  Kernel headers:   %s\n' "$headers_status"
+    fi
+    printf '  Reason:           %s\n' "$nvidia_reason"
+    if ((${#nvidia_packages[@]})); then
+        printf '  NVIDIA packages:  %s\n' "${nvidia_packages[*]}"
     fi
 
-    if [[ -n "$nvidia_module_package" ]]; then
-        nvidia_driver_selected=1
-        if [[ "$nvidia_module_package" == "nvidia" ]]; then
-            packages+=("$nvidia_module_package" nvidia-utils nvidia-settings)
-        else
-            packages+=(dkms "${header_packages[@]}" "$nvidia_module_package" nvidia-utils nvidia-settings)
-        fi
-    fi
-
-    if ((nvidia_driver_selected)) && ((HYBRID)); then
-        packages+=(nvidia-prime)
-    fi
-
-    if ((nvidia_driver_selected)); then
-        if multilib_enabled; then
-            packages+=(lib32-nvidia-utils)
-        else
-            log WARN "Multilib is disabled; skipping 32-bit NVIDIA libraries."
-        fi
-    fi
+    case "$nvidia_action" in
+        keep)
+            log INFO "Keeping the already-installed NVIDIA driver ($nvidia_module_package)."
+            nvidia_driver_selected=1
+            packages+=("${nvidia_packages[@]}")
+            ;;
+        install)
+            if ((DRY_RUN)); then
+                log INFO "Dry run: would ask for confirmation before installing NVIDIA driver ($nvidia_module_package)."
+                nvidia_driver_selected=1
+                packages+=("${nvidia_packages[@]}")
+            elif [[ ! -t 0 ]]; then
+                log WARN "Interactive terminal unavailable; skipping automatic NVIDIA driver installation ($nvidia_module_package). Run interactively to confirm."
+            else
+                printf '\n'
+                read -r -p "Proceed with NVIDIA driver installation ($nvidia_module_package)? [y/N] " nvidia_confirm || nvidia_confirm=""
+                if [[ "$nvidia_confirm" =~ ^[Yy]$ ]]; then
+                    nvidia_driver_selected=1
+                    packages+=("${nvidia_packages[@]}")
+                else
+                    log WARN "Skipping NVIDIA driver installation (not confirmed)."
+                fi
+            fi
+            ;;
+        blocked_headers)
+            log ERROR "Skipping NVIDIA DKMS driver installation because required kernel headers are missing: ${NVIDIA_MISSING_HEADERS[*]}"
+            log WARN "Install headers for all installed kernels (or switch to a supported kernel), then rerun module 03."
+            ;;
+        unsupported|*)
+            log WARN "Automatic NVIDIA driver installation skipped: $nvidia_reason"
+            case "$overall_support" in
+                legacy_580xx)
+                    log WARN "Manual AUR setup for Maxwell/Pascal/Volta: install dkms, kernel headers (${header_kernels[*]/%/-headers}), nvidia-580xx-dkms, and nvidia-580xx-utils (plus lib32-nvidia-580xx-utils if multilib is enabled)."
+                    ;;
+                legacy_470xx)
+                    log WARN "Manual setup for Kepler: install nvidia-470xx-dkms and nvidia-470xx-utils from the AUR, or use the open-source Nouveau driver."
+                    ;;
+                legacy_390xx)
+                    log WARN "Manual setup for Fermi: install nvidia-390xx-dkms and nvidia-390xx-utils from the AUR, or use the open-source Nouveau driver."
+                    ;;
+            esac
+            ;;
+    esac
 fi
 
 if gpu_has_vendor amd "$GPU_VENDORS"; then

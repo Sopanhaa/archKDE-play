@@ -245,8 +245,17 @@ No command ever uses automatic `--noconfirm` installation or reboots your PC.
 
 GPUs are detected automatically:
 
-- **NVIDIA** — installs `nvidia-open-dkms` (Turing/newer) or a matching DKMS
-  package, plus `nvidia-utils`, `nvidia-settings`, and 32-bit libraries.
+- **NVIDIA** — detects GPU model, PCI device ID (`10de:xxxx`), architecture, and
+  installed kernels, displays the selected driver plan, and asks for
+  confirmation before installing:
+  - **Turing and newer** (GTX 16-series, RTX 20/30/40/50-series, Hopper,
+    Blackwell) — selects `nvidia-open` (single `linux` kernel),
+    `nvidia-open-lts` (single `linux-lts` kernel), or `nvidia-open-dkms` with
+    validated `*-headers` for `linux-zen`, custom kernels, or multi-kernel
+    systems, plus `nvidia-utils`, `nvidia-settings`, and 32-bit libraries.
+  - **Existing working drivers** (`nvidia-open-dkms`, `nvidia-open`,
+    `nvidia-open-lts`, `nvidia-dkms`, `nvidia`, `nvidia-lts`, or legacy AUR
+    `nvidia-*xx-dkms`) are preserved and never replaced automatically.
 - **AMD** — installs Mesa, `vulkan-radeon`, and video acceleration drivers.
 - **Intel** — installs Mesa, `vulkan-intel`, and media drivers.
 - **Hybrid laptops** — installs drivers for each detected vendor; `prime-run`
@@ -255,9 +264,20 @@ GPUs are detected automatically:
 The installer **does not** force PRIME, change GPU power settings, disable the
 integrated GPU, or edit bootloader entries.
 
-> **Older NVIDIA cards:** if your GPU is older than Turing (for example a GTX
-> 10-series), install `nvidia-dkms` instead of `nvidia-open-dkms`. The installer
-> warns you during the GPU step.
+### Unsupported NVIDIA configurations
+
+To avoid installing an incompatible driver, automatic NVIDIA driver installation
+is skipped (with guidance) for:
+
+| Configuration | Reason & manual alternative |
+|---------------|-----------------------------|
+| **Maxwell (GTX 750/900), Pascal (GTX 10-series), Volta** | Not supported by `nvidia-open-dkms` or Arch's official 590+ packages. Install `nvidia-580xx-dkms` and `nvidia-580xx-utils` (plus `lib32-nvidia-580xx-utils`) from the AUR along with `dkms` and kernel headers. |
+| **Kepler (GTX 600/700)** | Legacy unsupported branch. Use `nvidia-470xx-dkms` from the AUR or the open-source Nouveau driver. |
+| **Fermi (GTX 400/500) and older** | Legacy unsupported branch. Use `nvidia-390xx-dkms` from the AUR or the open-source Nouveau driver. |
+| **Custom kernels without `*-headers`** | DKMS requires matching kernel headers for every installed kernel; DKMS installation is blocked until headers are available. |
+| **Mixed-generation multi-NVIDIA GPUs** | Systems combining incompatible NVIDIA generations (e.g., Turing+ and Pascal) require manual driver selection. |
+| **Unidentified NVIDIA PCI ID / model** | If the architecture cannot be identified, the installer refuses to guess a driver automatically. |
+| **Secure Boot** | Unsigned kernel/DKMS modules will not load; users must configure module signing themselves. |
 
 ---
 
@@ -328,7 +348,7 @@ bash ~/.local/share/archkde-play/source/scripts/health-check.sh
 | `pacman is locked` | Wait for another update or package manager to finish. Do not delete the lock unless you are sure no update is running. |
 | No internet / downloads fail | Reconnect, then rerun. Check with `ping archlinux.org`. |
 | Steam is missing | Enable `[multilib]` (the installer offers this), run `sudo pacman -Syu`, then `./install.sh --modules 05`. |
-| NVIDIA driver does not load | Check `dkms status`. With Secure Boot, sign the modules. Older GPUs may need `nvidia-dkms` instead of `nvidia-open-dkms`. |
+| NVIDIA driver does not load | Check `dkms status` and ensure `*-headers` are installed for every kernel. With Secure Boot, sign the modules. Pre-Turing GPUs (Maxwell/Pascal/Volta, e.g. GTX 10-series) require `nvidia-580xx-dkms` from the AUR rather than `nvidia-open-dkms`. |
 | Vulkan problems | Run `sudo pacman -S vulkan-tools`, then `vulkaninfo --summary`. Ensure `vulkan-radeon`, `vulkan-intel`, or `nvidia-utils` is installed. |
 | Packages were skipped | Refresh first with `sudo pacman -Syu`, then rerun the module. |
 | Another login manager is installed | The installer will **not** switch display managers automatically. Disable your current one and enable `sddm` yourself if you want SDDM. |

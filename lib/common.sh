@@ -197,7 +197,7 @@ internet_available() {
 # works on minimal systems.
 detect_system_gpu_info() {
     local info=""
-    local device class vendor_id
+    local device class vendor_id device_id
 
     if command -v lspci >/dev/null 2>&1; then
         info="$(lspci -nn 2>/dev/null |
@@ -216,7 +216,14 @@ detect_system_gpu_info() {
         case "$class" in
             0x0300*|0x0302*|0x0380*)
                 vendor_id="$(<"$device/vendor")"
-                printf '%s: display controller\n' "${vendor_id#0x}"
+                vendor_id="${vendor_id#0x}"
+                if [[ -r "$device/device" ]]; then
+                    device_id="$(<"$device/device")"
+                    device_id="${device_id#0x}"
+                    printf 'display controller [%s:%s]\n' "${vendor_id,,}" "${device_id,,}"
+                else
+                    printf '%s: display controller\n' "${vendor_id,,}"
+                fi
                 ;;
         esac
     done
@@ -285,6 +292,338 @@ gpu_is_hybrid() {
         fi
     done
     ((count > 1))
+}
+
+nvidia_gpu_pci_id() {
+    local line="${1:-}"
+    local lower="${line,,}"
+    if [[ "$lower" =~ 10de:([0-9a-f]{4}) ]]; then
+        printf '10de:%s\n' "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    printf 'unknown\n'
+}
+
+nvidia_gpu_model() {
+    local line="${1:-}"
+    local model="$line"
+    local lower
+
+    # Strip PCI address and display controller class prefix when present.
+    if [[ "$model" =~ ^[0-9a-fA-F:.]+[[:space:]]+(VGA|3D|Display)[^:]*:[[:space:]]*(.*)$ ]]; then
+        model="${BASH_REMATCH[2]}"
+    fi
+
+    # Remove revision suffix, vendor prefix, and trailing PCI ID annotations.
+    model="$(printf '%s' "$model" | sed -E \
+        -e 's/[[:space:]]*\(rev[[:space:]]+[0-9a-fA-F]+\)[[:space:]]*$//' \
+        -e 's/[[:space:]]*[[(]10[dD][eE]:[0-9a-fA-F]{4}[])][[:space:]]*$//' \
+        -e 's/^[Nn][Vv][Ii][Dd][Ii][Aa][[:space:]]+[Cc]orporation[[:space:]]*//' \
+        -e 's/^[Nn][Vv][Ii][Dd][Ii][Aa][[:space:]]*//' \
+        -e 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+    model="${model//|//}"
+    lower="${model,,}"
+
+    if [[ -z "$model" || "$lower" == "display controller" || "$lower" == "10de: display controller" ]]; then
+        printf 'Unknown NVIDIA GPU\n'
+    else
+        printf '%s\n' "$model"
+    fi
+}
+
+# Emit one "pci_id|model" line per NVIDIA display adapter from lspci/sysfs info.
+detect_nvidia_gpus() {
+    local info="${1:-}"
+    local line lower pci_id model
+
+    while IFS= read -r line; do
+        [[ -n "${line//[[:space:]]/}" ]] || continue
+        lower="${line,,}"
+        if [[ "$lower" =~ (nvidia|10de:) ]]; then
+            pci_id="$(nvidia_gpu_pci_id "$line")"
+            model="$(nvidia_gpu_model "$line")"
+            printf '%s|%s\n' "$pci_id" "$model"
+        fi
+    done <<<"$info"
+}
+
+# Classify an NVIDIA GPU architecture using die codename, PCI device ID, and
+# model name fallback. Outputs one of:
+# blackwell, ada, hopper, ampere, turing, volta, pascal, maxwell, kepler,
+# fermi, legacy, unknown.
+classify_nvidia_architecture() {
+    local pci_id="${1:-}"
+    local model="${2:-}"
+    local lower_pci="${pci_id,,}"
+    local lower_model="${model,,}"
+    local dev_num=0
+
+    # Stage 1: Explicit NVIDIA die codename (highest precision).
+    if [[ "$lower_model" =~ (^|[^a-z0-9])gb[0-9]{2,3} ]]; then
+        printf 'blackwell\n'; return 0
+    elif [[ "$lower_model" =~ (^|[^a-z0-9])ad[0-9]{3} ]]; then
+        printf 'ada\n'; return 0
+    elif [[ "$lower_model" =~ (^|[^a-z0-9])gh[0-9]{3} ]]; then
+        printf 'hopper\n'; return 0
+    elif [[ "$lower_model" =~ (^|[^a-z0-9])ga[0-9]{3} ]]; then
+        printf 'ampere\n'; return 0
+    elif [[ "$lower_model" =~ (^|[^a-z0-9])tu[0-9]{3} ]]; then
+        printf 'turing\n'; return 0
+    elif [[ "$lower_model" =~ (^|[^a-z0-9])gv[0-9]{3} ]]; then
+        printf 'volta\n'; return 0
+    elif [[ "$lower_model" =~ (^|[^a-z0-9])gp[0-9]{3} ]]; then
+        printf 'pascal\n'; return 0
+    elif [[ "$lower_model" =~ (^|[^a-z0-9])gm[0-9]{3} ]]; then
+        printf 'maxwell\n'; return 0
+    elif [[ "$lower_model" =~ (^|[^a-z0-9])gk[0-9]{3} ]]; then
+        printf 'kepler\n'; return 0
+    elif [[ "$lower_model" =~ (^|[^a-z0-9])gf[0-9]{3} ]]; then
+        printf 'fermi\n'; return 0
+    fi
+
+    # Stage 2: PCI device ID ranges (10de:xxxx), verified against pci.ids.
+    if [[ "$lower_pci" =~ 10de:([0-9a-f]{4}) ]]; then
+        dev_num=$((16#${BASH_REMATCH[1]}))
+        if ((dev_num >= 0x2900 && dev_num <= 0x5fff)); then
+            printf 'blackwell\n'; return 0
+        elif ((dev_num >= 0x2600 && dev_num <= 0x28ff)); then
+            printf 'ada\n'; return 0
+        elif ((dev_num >= 0x2300 && dev_num <= 0x23ff)); then
+            printf 'hopper\n'; return 0
+        elif (((dev_num >= 0x2080 && dev_num <= 0x20ff) ||
+            (dev_num >= 0x2200 && dev_num <= 0x22ff) ||
+            (dev_num >= 0x2400 && dev_num <= 0x25ff))); then
+            printf 'ampere\n'; return 0
+        elif (((dev_num >= 0x1e00 && dev_num <= 0x1fff) ||
+            (dev_num >= 0x2180 && dev_num <= 0x21ff))); then
+            printf 'turing\n'; return 0
+        elif ((dev_num >= 0x1d80 && dev_num <= 0x1dff)); then
+            printf 'volta\n'; return 0
+        elif (((dev_num >= 0x1580 && dev_num <= 0x15ff) ||
+            (dev_num >= 0x1700 && dev_num <= 0x173f) ||
+            (dev_num >= 0x1b00 && dev_num <= 0x1cff) ||
+            (dev_num >= 0x1d00 && dev_num <= 0x1d7f))); then
+            printf 'pascal\n'; return 0
+        elif (((dev_num >= 0x1340 && dev_num <= 0x14ff) ||
+            (dev_num >= 0x1600 && dev_num <= 0x16ff) ||
+            (dev_num >= 0x1740 && dev_num <= 0x17ff))); then
+            printf 'maxwell\n'; return 0
+        elif ((dev_num >= 0x0fc0 && dev_num <= 0x133f)); then
+            if [[ "$lower_model" =~ (gtx[[:space:]]*[45][0-9]{2}|gts[[:space:]]*4[0-9]{2}|gt[[:space:]]*[45][0-9]{2}) ]]; then
+                printf 'fermi\n'; return 0
+            fi
+            printf 'kepler\n'; return 0
+        elif ((dev_num >= 0x06c0 && dev_num <= 0x0fbf)); then
+            printf 'fermi\n'; return 0
+        elif ((dev_num >= 0x0020 && dev_num < 0x06c0)); then
+            printf 'legacy\n'; return 0
+        fi
+    fi
+
+    # Stage 3: Marketing product name fallback when PCI ID is absent.
+    if [[ "$lower_model" =~ rtx[[:space:]]*50[0-9]{2} ]]; then
+        printf 'blackwell\n'
+    elif [[ "$lower_model" =~ rtx[[:space:]]*40[0-9]{2} ]]; then
+        printf 'ada\n'
+    elif [[ "$lower_model" =~ rtx[[:space:]]*(30[0-9]{2}|2050) ]]; then
+        printf 'ampere\n'
+    elif [[ "$lower_model" =~ (rtx[[:space:]]*20[0-9]{2}|gtx[[:space:]]*16[0-9]{2}|titan[[:space:]]+rtx) ]]; then
+        printf 'turing\n'
+    elif [[ "$lower_model" =~ titan[[:space:]]+v([^a-z0-9]|$) ]]; then
+        printf 'volta\n'
+    elif [[ "$lower_model" =~ (gtx[[:space:]]*10[0-9]{2}|gt[[:space:]]*1030|titan[[:space:]]+xp|mx[123]50) ]]; then
+        printf 'pascal\n'
+    elif [[ "$lower_model" =~ (gtx[[:space:]]*9[0-9]{2}|gtx[[:space:]]*7(45|50)) ]]; then
+        printf 'maxwell\n'
+    elif [[ "$lower_model" =~ (gtx[[:space:]]*[67][0-9]{2}|gt[[:space:]]*7[0-4][0-9]) ]]; then
+        printf 'kepler\n'
+    elif [[ "$lower_model" =~ (gtx[[:space:]]*[45][0-9]{2}|gts[[:space:]]*4[0-9]{2}|gt[[:space:]]*[45][0-9]{2}) ]]; then
+        printf 'fermi\n'
+    else
+        printf 'unknown\n'
+    fi
+}
+
+nvidia_architecture_label() {
+    case "${1:-}" in
+        blackwell) printf 'Blackwell' ;;
+        ada) printf 'Ada Lovelace' ;;
+        hopper) printf 'Hopper' ;;
+        ampere) printf 'Ampere' ;;
+        turing) printf 'Turing' ;;
+        volta) printf 'Volta' ;;
+        pascal) printf 'Pascal' ;;
+        maxwell) printf 'Maxwell' ;;
+        kepler) printf 'Kepler' ;;
+        fermi) printf 'Fermi' ;;
+        legacy) printf 'Legacy (pre-Fermi)' ;;
+        *) printf 'Unknown' ;;
+    esac
+}
+
+nvidia_architecture_support() {
+    case "${1:-}" in
+        turing|ampere|hopper|ada|blackwell) printf 'open_supported\n' ;;
+        maxwell|pascal|volta) printf 'legacy_580xx\n' ;;
+        kepler) printf 'legacy_470xx\n' ;;
+        fermi) printf 'legacy_390xx\n' ;;
+        legacy) printf 'unsupported\n' ;;
+        *) printf 'unknown\n' ;;
+    esac
+}
+
+detect_installed_kernels() {
+    local kernel pkgbase pkgbase_file
+    local modules_dir="${ARCHKDE_MODULES_DIR:-/usr/lib/modules}"
+    local -a found=()
+    local -A seen=()
+
+    for kernel in linux linux-lts linux-zen linux-hardened linux-rt linux-rt-lts; do
+        if package_installed "$kernel"; then
+            seen["$kernel"]=1
+            found+=("$kernel")
+        fi
+    done
+
+    if [[ -d "$modules_dir" ]]; then
+        for pkgbase_file in "$modules_dir"/*/pkgbase; do
+            [[ -r "$pkgbase_file" ]] || continue
+            IFS= read -r pkgbase <"$pkgbase_file" || continue
+            [[ -n "$pkgbase" ]] || continue
+            validate_package_name "$pkgbase" || continue
+            [[ -z "${seen[$pkgbase]:-}" ]] || continue
+            if package_installed "$pkgbase"; then
+                seen["$pkgbase"]=1
+                found+=("$pkgbase")
+            fi
+        done
+    fi
+
+    if ((${#found[@]})); then
+        printf '%s\n' "${found[@]}"
+    fi
+}
+
+detect_installed_nvidia_driver() {
+    local pkg
+    for pkg in \
+        nvidia-open-dkms \
+        nvidia-open \
+        nvidia-open-lts \
+        nvidia-dkms \
+        nvidia \
+        nvidia-lts \
+        nvidia-580xx-dkms \
+        nvidia-470xx-dkms \
+        nvidia-390xx-dkms; do
+        if package_installed "$pkg"; then
+            printf '%s\n' "$pkg"
+            return 0
+        fi
+    done
+    return 1
+}
+
+nvidia_driver_is_dkms() {
+    [[ "${1:-}" == *-dkms ]]
+}
+
+nvidia_driver_is_legacy_aur() {
+    case "${1:-}" in
+        nvidia-580xx-dkms|nvidia-470xx-dkms|nvidia-390xx-dkms) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+NVIDIA_VALID_HEADERS=()
+NVIDIA_MISSING_HEADERS=()
+
+validate_kernel_headers() {
+    local kernel header
+    NVIDIA_VALID_HEADERS=()
+    NVIDIA_MISSING_HEADERS=()
+
+    if (($# == 0)); then
+        return 1
+    fi
+
+    for kernel in "$@"; do
+        header="${kernel}-headers"
+        if ! validate_package_name "$header"; then
+            NVIDIA_MISSING_HEADERS+=("$header")
+        elif package_installed "$header" || package_available "$header"; then
+            NVIDIA_VALID_HEADERS+=("$header")
+        else
+            NVIDIA_MISSING_HEADERS+=("$header")
+        fi
+    done
+
+    ((${#NVIDIA_MISSING_HEADERS[@]} == 0))
+}
+
+# Select the NVIDIA driver action based on architecture support class, any
+# already-installed driver, and the list of installed kernels.
+# Outputs: "action|driver|reason" where action is keep, install, or unsupported.
+select_nvidia_driver_plan() {
+    local support_class="${1:-unknown}"
+    local installed_driver="${2:-}"
+    shift 2 || true
+    local -a kernels=("$@")
+
+    if [[ -n "$installed_driver" ]]; then
+        printf 'keep|%s|%s\n' "$installed_driver" \
+            "Existing NVIDIA driver ($installed_driver) is already installed and will not be replaced automatically."
+        return 0
+    fi
+
+    case "$support_class" in
+        open_supported)
+            if ((${#kernels[@]} == 1)) && [[ "${kernels[0]}" == "linux" ]] &&
+                package_available nvidia-open; then
+                printf 'install|nvidia-open|%s\n' \
+                    "Turing or newer GPU with the standard linux kernel only."
+            elif ((${#kernels[@]} == 1)) && [[ "${kernels[0]}" == "linux-lts" ]] &&
+                package_available nvidia-open-lts; then
+                printf 'install|nvidia-open-lts|%s\n' \
+                    "Turing or newer GPU with the linux-lts kernel only."
+            elif package_available nvidia-open-dkms; then
+                printf 'install|nvidia-open-dkms|%s\n' \
+                    "Turing or newer GPU using DKMS for multiple or custom kernels."
+            else
+                printf 'unsupported|none|%s\n' \
+                    "No supported open NVIDIA driver package (nvidia-open-dkms/nvidia-open) was found in the enabled repositories."
+            fi
+            ;;
+        legacy_580xx)
+            if ((!DRY_RUN)) && package_available nvidia-580xx-dkms; then
+                printf 'install|nvidia-580xx-dkms|%s\n' \
+                    "Maxwell/Pascal/Volta GPU using nvidia-580xx-dkms from an enabled repository."
+            else
+                printf 'unsupported|nvidia-580xx-dkms|%s\n' \
+                    "Maxwell, Pascal, and Volta GPUs are not supported by nvidia-open-dkms. Install nvidia-580xx-dkms and nvidia-580xx-utils from the AUR."
+            fi
+            ;;
+        legacy_470xx)
+            printf 'unsupported|nvidia-470xx-dkms|%s\n' \
+                "Kepler GPUs are legacy and unsupported by official Arch NVIDIA packages. Use nvidia-470xx-dkms from the AUR or the Nouveau driver."
+            ;;
+        legacy_390xx)
+            printf 'unsupported|nvidia-390xx-dkms|%s\n' \
+                "Fermi GPUs are legacy and unsupported by official Arch NVIDIA packages. Use nvidia-390xx-dkms from the AUR or the Nouveau driver."
+            ;;
+        mixed)
+            printf 'unsupported|none|%s\n' \
+                "Multiple NVIDIA GPUs from incompatible generations were detected; select and install a compatible driver manually."
+            ;;
+        unsupported)
+            printf 'unsupported|none|%s\n' \
+                "This legacy NVIDIA GPU is unsupported by current NVIDIA drivers; use the open-source Nouveau driver instead."
+            ;;
+        *)
+            printf 'unsupported|none|%s\n' \
+                "Could not identify the NVIDIA GPU architecture; refusing to install a potentially incompatible driver automatically."
+            ;;
+    esac
 }
 
 show_hardware_summary() {

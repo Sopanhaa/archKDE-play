@@ -7,6 +7,15 @@ set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Arrow-menu tests require a non-dumb terminal and UTF-8 locale unless
+# explicitly overridden by an individual fallback test case below.
+if [[ "${TERM:-dumb}" == "dumb" ]]; then
+    export TERM=xterm-256color
+fi
+if [[ "${LANG:-C}" == "C" || "${LANG:-POSIX}" == "POSIX" ]]; then
+    export LANG=C.UTF-8
+fi
+
 if ! command -v bwrap >/dev/null 2>&1 || ! command -v script >/dev/null 2>&1; then
     printf 'skip - bwrap or script is unavailable\n'
     exit 0
