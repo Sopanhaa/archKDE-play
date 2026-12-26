@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arch:
+    name: Lint and test on Arch Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The interactive tests use bubblewrap, which needs user namespaces.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Run lint, tests, and a full dry run
+        run: |
+          docker run --rm --privileged -v "$PWD:/src:ro" archlinux:latest bash -euo pipefail -c '
+            pacman -Syu --noconfirm --needed base-devel bubblewrap git pciutils shellcheck
+            useradd -m tester
+            cp -r /src /home/tester/project
+            chown -R tester: /home/tester/project
+            runuser -u tester -- env HOME=/home/tester TERM=xterm-256color LANG=C.UTF-8 bash -euo pipefail -c "
+              cd /home/tester/project
+              bash scripts/lint.sh
+              bash install.sh --dry-run --full --no-color
+            "
+          '

@@ -156,6 +156,7 @@ test_missing_headers_detected() (
 assert "detects missing DKMS kernel headers accurately" test_missing_headers_detected
 
 test_driver_selection_matrix() (
+    # shellcheck disable=SC2329  # called by the function under test
     pacman() {
         case "$*" in
             "-Si -- nvidia-open"|"-Si -- nvidia-open-lts"|"-Si -- nvidia-open-dkms") return 0 ;;

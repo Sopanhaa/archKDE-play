@@ -95,12 +95,14 @@ bash scripts/rollback.sh --dry-run # Preview removal of unchanged project config
 <details>
 <summary>Advanced verification &amp; troubleshooting</summary>
 
-### Pin a release tag or archive hash
+### Pin a commit or archive hash
 
 ```bash
-ARCHKDE_REF=v1.2.3 bash archkde-install.sh
+ARCHKDE_REF=<full-commit-hash> bash archkde-install.sh
 ARCHKDE_SHA256=<sha256> bash archkde-install.sh
 ```
+
+The `v1.0.0` tag predates the verified installer and cannot be used with `ARCHKDE_REF`.
 
 After a one-command install, the verified source is saved to `~/.local/share/archkde-play/source` and logs to `~/.local/state/archkde-play/logs/`.
 
