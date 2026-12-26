@@ -66,7 +66,9 @@ bash install.sh --check               # Read-only compatibility check
 
 - **NVIDIA:** detects GPU model, PCI device ID (`10de:xxxx`), architecture, and installed kernels, displays the driver plan, and asks for confirmation before installing.
   - **Turing and newer** (GTX 16-series, RTX 20/30/40/50-series, Hopper, Blackwell): selects `nvidia-open` (`linux` only), `nvidia-open-lts` (`linux-lts` only), or `nvidia-open-dkms` with validated `*-headers` for `linux-zen`, custom, or multi-kernel systems.
-  - **Existing drivers** are kept untouched and never replaced automatically.
+  - **Existing drivers** are never replaced without asking. If `nvidia-open` does not cover every installed kernel (for example after adding `linux-zen`), the installer offers `nvidia-open-dkms`.
+  - **Older GPUs still using the `nvidia` package:** a full upgrade (`pacman -Syu`) can replace it with `nvidia-open`, which does not support them. The installer warns and asks before upgrading.
+  - After installation, it checks that every installed kernel has an NVIDIA module.
 - **AMD / Intel / Hybrid:** installs Mesa, Vulkan (`vulkan-radeon` / `vulkan-intel`), video acceleration, and `nvidia-prime` (`prime-run`) for hybrid laptops without disabling the integrated GPU.
 
 **Unsupported NVIDIA setups** (skipped automatically with guidance):

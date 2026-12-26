@@ -365,7 +365,7 @@ MODULES_COMPLETED=()
 
 usage() {
     cat <<'EOF'
-Usage: ./install.sh [options]
+Usage: bash install.sh [options]
        bash archkde-install.sh [options]   (downloaded entry script)
 
 One-command install:
@@ -373,10 +373,10 @@ One-command install:
   bash archkde-install.sh
 
 Recommended:
-  ./install.sh                  Show the setup menu.
-  ./install.sh --recommended    Install the recommended gaming setup.
-  ./install.sh --gaming         Install gaming tools only (KDE already installed).
-  ./install.sh --dry-run        Preview everything without changing anything.
+  bash install.sh                  Show the setup menu.
+  bash install.sh --recommended    Install the recommended gaming setup.
+  bash install.sh --gaming         Install gaming tools only (KDE already installed).
+  bash install.sh --dry-run        Preview everything without changing anything.
 
 Options:
   --dry-run       Preview every action without changing the system.
@@ -412,8 +412,7 @@ EOF
 
 project_version() {
     local version=""
-    if command -v git >/dev/null 2>&1 &&
-        git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if project_is_git_checkout; then
         version="$(git -C "$ROOT_DIR" describe --tags --always --dirty 2>/dev/null || true)"
     fi
     printf '%s\n' "${version:-${ARCHKDE_VERSION:-dev}}"
@@ -692,7 +691,16 @@ if ((!DRY_RUN)); then
 fi
 printf '\nNext steps:\n'
 if [[ " $SELECTED_MODULES " == *" 02 "* || " $SELECTED_MODULES " == *" 03 "* ]]; then
-    printf '  - Reboot when convenient so the new kernel and GPU drivers load.\n'
+    missing_modules=""
+    if ((!DRY_RUN)) && detect_installed_nvidia_driver >/dev/null; then
+        missing_modules="$(kernels_missing_nvidia_module)"
+    fi
+    if [[ -n "$missing_modules" ]]; then
+        log WARN "No NVIDIA driver module exists for: ${missing_modules//$'\n'/, }"
+        log WARN "Do not boot these kernels yet. Run: bash \"$ROOT_DIR/install.sh\" --modules 03"
+    else
+        printf '  - Reboot when convenient so the new kernel and GPU drivers load.\n'
+    fi
 fi
 if [[ " $SELECTED_MODULES " == *" 08 "* ]]; then
     printf '  - Sign out and back in if this setup added you to the libvirt group.\n'

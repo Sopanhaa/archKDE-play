@@ -4,7 +4,7 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/lib/common.sh"
 
-root_source="$(findmnt -no SOURCE / 2>/dev/null || true)"
+root_source="$(root_block_device || true)"
 if [[ -n "$root_source" ]] && lsblk -ndo ROTA "$root_source" 2>/dev/null | grep -qx 0; then
     enable_service fstrim.timer 1 || true
     log INFO "Weekly SSD discard is enabled through fstrim.timer."
