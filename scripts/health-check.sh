@@ -1,5 +1,3 @@
-
-
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
@@ -79,6 +77,14 @@ if gpu_has_vendor nvidia "$GPU_VENDORS"; then
         pass "NVIDIA kernel module is loaded"
     else
         warn "NVIDIA kernel module is not loaded (it may load only when needed)"
+    fi
+    if detect_installed_nvidia_driver >/dev/null; then
+        missing_modules="$(kernels_missing_nvidia_module)"
+        if [[ -z "$missing_modules" ]]; then
+            pass "Every installed kernel has an NVIDIA module"
+        else
+            warn "No NVIDIA module for: ${missing_modules//$'\n'/, } (rerun module 03)"
+        fi
     fi
     if command -v nvidia-smi >/dev/null 2>&1; then
         pass "nvidia-smi is available"

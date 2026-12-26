@@ -39,8 +39,9 @@ manifest come from the same repository and branch. If the GitHub account, the
 `main` branch, or a maintainer account is compromised, an attacker can replace
 both. For higher assurance:
 
-- Use a release tag instead of a moving branch:
-  `ARCHKDE_REF=v1.2.3 bash archkde-install.sh`
+- Pin a full commit hash instead of a moving branch:
+  `ARCHKDE_REF=<full-commit-hash> bash archkde-install.sh`
+  (the `v1.0.0` tag predates `SHA256SUMS` and cannot be used here).
 - Pin the archive hash with `ARCHKDE_SHA256=<sha256>`.
 - For a separate trust channel, host `SHA256SUMS` elsewhere and set
   `ARCHKDE_CHECKSUM_URL=https://trusted.example/SHA256SUMS`.

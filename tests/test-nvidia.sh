@@ -156,6 +156,7 @@ test_missing_headers_detected() (
 assert "detects missing DKMS kernel headers accurately" test_missing_headers_detected
 
 test_driver_selection_matrix() (
+    # shellcheck disable=SC2329  # called by the function under test
     pacman() {
         case "$*" in
             "-Si -- nvidia-open"|"-Si -- nvidia-open-lts"|"-Si -- nvidia-open-dkms") return 0 ;;
@@ -238,14 +239,20 @@ EOF
 case "$1" in
     -Q)
         pkg="$2"
-        [[ " ${MOCK_INSTALLED_PKGS:-} " == *" $pkg "* ]] && exit 0
-        exit 1
+        # Like real pacman, resolve "provides" and print the providing package.
+        for provided in ${MOCK_PROVIDES:-}; do
+            [[ "${provided%%=*}" == "$pkg" ]] && { printf '%s 1.0-1\n' "${provided#*=}"; exit 0; }
+        done
+        [[ " ${MOCK_INSTALLED_PKGS:-} " == *" $pkg "* ]] || exit 1
+        printf '%s 1.0-1\n' "$pkg"
+        exit 0
         ;;
     -Si)
         shift
         [[ "${1:-}" == "--" ]] && shift
         for pkg in "$@"; do
             [[ " ${MOCK_AVAILABLE_PKGS:-} " == *" $pkg "* ]] || exit 1
+            printf 'Version         : %s\n' "${MOCK_REPO_VERSION:-1.0-1}"
         done
         exit 0
         ;;
@@ -266,6 +273,12 @@ if [[ "${1:-}" == "pacman" ]]; then
 fi
 printf 'sudo %s\n' "$*" >>"$MOCK_CMD_LOG"
 exit 0
+EOF
+
+    # The mocked sudo installs nothing, so give /etc files a placeholder digest.
+    cat >"$bin_dir/sha256sum" <<'EOF'
+#!/usr/bin/env bash
+printf '%064d  %s\n' 0 "${@: -1}"
 EOF
 
     chmod +x "$bin_dir"/*
@@ -420,6 +433,85 @@ if command -v script >/dev/null 2>&1; then
     }
     assert "03-gpu.sh installs validated DKMS driver and headers when user confirms" scenario_tty_accept
 fi
+
+# Create a fake installed kernel: name, version, and "module" to add nvidia.ko.
+add_kernel_dir() {
+    local dir="$tmp_dir/sc-$1/modules/$3"
+    mkdir -p -- "$dir/updates/dkms"
+    printf '%s\n' "$2" >"$dir/pkgbase"
+    [[ "${4:-}" != module ]] || : >"$dir/updates/dkms/nvidia.ko.zst"
+}
+
+# Scenario J: nvidia-580xx-dkms provides "nvidia" but must not be mistaken for it
+MOCK_PROVIDES="nvidia=nvidia-580xx-dkms nvidia-utils=nvidia-580xx-utils" \
+    run_gpu_module_scenario "provides-580xx" "$pascal_line" \
+    "linux dkms linux-headers nvidia-580xx-dkms nvidia-580xx-utils" "$std_avail" 0
+scenario_provides_580xx() {
+    local out="$tmp_dir/sc-provides-580xx/output.log"
+    local cmds="$tmp_dir/sc-provides-580xx/commands.log"
+    grep -Fq "Existing driver:  nvidia-580xx-dkms" "$out" &&
+        ! grep -Eq "nvidia-utils|nvidia-settings" "$cmds"
+}
+assert "03-gpu.sh identifies nvidia-580xx-dkms even though it provides nvidia" scenario_provides_580xx
+
+# Scenario K: a prebuilt open driver plus linux-zen proposes the DKMS package
+run_gpu_module_scenario "switch-dkms" "$ampere_line" "linux linux-zen nvidia-open nvidia-utils" "$std_avail" 1
+scenario_switch_dkms() {
+    local out="$tmp_dir/sc-switch-dkms/output.log"
+    grep -Fq "Selected driver:  nvidia-open-dkms" "$out" &&
+        grep -Fq "nvidia-open does not cover every installed kernel (linux linux-zen)" "$out" &&
+        grep -Fq "would ask for confirmation" "$out"
+}
+assert "03-gpu.sh offers DKMS when nvidia-open does not cover linux-zen" scenario_switch_dkms
+
+# Scenario L: DKMS build failures and missing modules are reported
+dkms_installed="linux linux-zen linux-headers linux-zen-headers dkms nvidia-open-dkms nvidia-utils nvidia-settings lib32-nvidia-utils"
+add_kernel_dir dkms-failed linux 1.0-arch module
+add_kernel_dir dkms-failed linux-zen 1.0-zen
+run_gpu_module_scenario "dkms-failed" "$ampere_line" "$dkms_installed" "$std_avail" 0
+scenario_dkms_failed() {
+    local out="$tmp_dir/sc-dkms-failed/output.log"
+    grep -Fq "No NVIDIA module was found for kernel: linux-zen 1.0-zen" "$out" &&
+        ! grep -Fq "found for kernel: linux 1.0-arch" "$out" &&
+        grep -Fq "The NVIDIA driver is not ready" "$out" &&
+        ! grep -Fq "GPU setup finished" "$out"
+}
+assert "03-gpu.sh fails when a DKMS module was not built" scenario_dkms_failed
+
+add_kernel_dir dkms-ok linux 1.0-arch module
+add_kernel_dir dkms-ok linux-zen 1.0-zen module
+run_gpu_module_scenario "dkms-ok" "$ampere_line" "$dkms_installed" "$std_avail" 0
+assert "03-gpu.sh succeeds when every kernel has a module" \
+    grep -Fq "GPU setup finished" "$tmp_dir/sc-dkms-ok/output.log"
+
+# Scenario M: headers newer than the installed kernel block a DKMS install
+MOCK_REPO_VERSION=2.0-1 run_gpu_module_scenario "header-mismatch" "$ampere_line" "linux linux-zen" "$std_avail" 0
+scenario_header_mismatch() {
+    local out="$tmp_dir/sc-header-mismatch/output.log"
+    grep -Fq "Action:           blocked_headers" "$out" &&
+        grep -Fq "version mismatch: linux linux-zen" "$out" &&
+        ! grep -Fq "nvidia-open-dkms" "$tmp_dir/sc-header-mismatch/commands.log"
+}
+assert "03-gpu.sh blocks DKMS when headers do not match the kernel version" scenario_header_mismatch
+
+# Upgrade guard for GPUs that current official packages no longer support
+upgrade_guard() (
+    local installed="$1"
+    local gpu="$2"
+    # shellcheck disable=SC2329  # called by the function under test
+    pacman() { [[ "$1" == -Q && "$2" == "$installed" ]] && printf '%s 580-1\n' "$2"; }
+    # shellcheck disable=SC2329
+    detect_system_gpu_info() { printf '%s\n' "$gpu"; }
+    confirm_legacy_nvidia_upgrade </dev/null >/dev/null
+)
+assert_failure() {
+    local description="$1"
+    shift
+    if "$@"; then assert "$description" false; else assert "$description" true; fi
+}
+assert_failure "full upgrade needs confirmation for Pascal with the nvidia package" upgrade_guard nvidia "$pascal_line"
+assert "full upgrade is not blocked for Pascal with nvidia-580xx-dkms" upgrade_guard nvidia-580xx-dkms "$pascal_line"
+assert "full upgrade is not blocked for Turing and newer GPUs" upgrade_guard nvidia "$ampere_line"
 
 printf '\n%d NVIDIA tests, %d failures\n' "$tests_run" "$tests_failed"
 ((tests_failed == 0))

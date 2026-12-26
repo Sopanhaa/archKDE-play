@@ -63,6 +63,9 @@ else
 fi
 
 log INFO "Updating official Arch packages."
+if ! confirm_legacy_nvidia_upgrade; then
+    die "Update stopped to protect the installed NVIDIA driver; nothing was updated."
+fi
 sudo_run pacman -Syu
 
 if command -v flatpak >/dev/null 2>&1; then
@@ -103,7 +106,7 @@ else
     fi
 fi
 
-if git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if project_is_git_checkout; then
     if [[ -n "$(git -C "$ROOT_DIR" status --porcelain)" ]]; then
         log WARN "Project repository has local changes; skipping Git update to avoid overwriting work."
     else

@@ -99,6 +99,21 @@ if gpu_has_vendor nvidia "$GPU_VENDORS"; then
                 fi
                 ;;
         esac
+        # A prebuilt open module leaves other kernels without a driver. Offer the
+        # DKMS package instead; the confirmation below still applies.
+        kernel_mismatch=0
+        for kernel in "${installed_kernels[@]}"; do
+            case "$nvidia_module_package:$kernel" in
+                nvidia-open:linux|nvidia-open-lts:linux-lts) ;;
+                nvidia-open:*|nvidia-open-lts:*) kernel_mismatch=1 ;;
+            esac
+        done
+        if ((kernel_mismatch)) && [[ "$overall_support" == "open_supported" ]] &&
+            { ((DRY_RUN)) || [[ -t 0 ]]; } && package_available nvidia-open-dkms; then
+            nvidia_reason="$nvidia_module_package does not cover every installed kernel (${installed_kernels[*]}). Pacman will ask to replace it with nvidia-open-dkms; answer yes there to continue."
+            nvidia_action="install"
+            nvidia_module_package="nvidia-open-dkms"
+        fi
         if [[ "$nvidia_module_package" == nvidia-open* &&
             "$overall_support" != "open_supported" &&
             "$overall_support" != "unknown" ]]; then
@@ -108,6 +123,7 @@ if gpu_has_vendor nvidia "$GPU_VENDORS"; then
 
     headers_status="not required (prebuilt kernel module)"
     nvidia_packages=()
+    headers_hint="Install headers for all installed kernels (or switch to a supported kernel), then rerun module 03."
     if [[ "$nvidia_action" == "install" || "$nvidia_action" == "keep" ]]; then
         if nvidia_driver_is_dkms "$nvidia_module_package"; then
             if validate_kernel_headers "${header_kernels[@]}"; then
@@ -120,6 +136,17 @@ if gpu_has_vendor nvidia "$GPU_VENDORS"; then
                     nvidia_reason="DKMS requires matching kernel headers for every installed kernel; install or enable repositories providing ${NVIDIA_MISSING_HEADERS[*]}."
                 else
                     log WARN "Missing kernel headers for installed DKMS driver ($nvidia_module_package): ${NVIDIA_MISSING_HEADERS[*]}"
+                fi
+            fi
+            mismatched="$(kernels_with_mismatched_headers "${installed_kernels[@]}")"
+            if [[ -n "$mismatched" && "$nvidia_action" != "blocked_headers" ]]; then
+                headers_status="version mismatch: ${mismatched//$'\n'/ }"
+                headers_hint="Run 'sudo pacman -Syu', reboot, then rerun module 03."
+                if [[ "$nvidia_action" == "install" ]]; then
+                    nvidia_action="blocked_headers"
+                    nvidia_reason="Kernel and header versions differ, so DKMS cannot build the driver until the system is fully upgraded."
+                else
+                    log WARN "Kernel and header versions differ (${mismatched//$'\n'/ }). $headers_hint"
                 fi
             fi
         fi
@@ -223,8 +250,8 @@ if gpu_has_vendor nvidia "$GPU_VENDORS"; then
             fi
             ;;
         blocked_headers)
-            log ERROR "Skipping NVIDIA DKMS driver installation because required kernel headers are missing: ${NVIDIA_MISSING_HEADERS[*]}"
-            log WARN "Install headers for all installed kernels (or switch to a supported kernel), then rerun module 03."
+            log ERROR "Skipping NVIDIA DKMS driver installation because of kernel headers ($headers_status)."
+            log WARN "$headers_hint"
             ;;
         unsupported|*)
             log WARN "Automatic NVIDIA driver installation skipped: $nvidia_reason"
@@ -272,6 +299,25 @@ if ((nvidia_driver_selected)); then
     else
         ensure_managed_config "$ROOT_DIR/config/nvidia-drm.conf" "$nvidia_config"
         log INFO "NVIDIA DRM modesetting is configured through the project-managed modprobe file."
+    fi
+fi
+
+# pacman succeeds even when a DKMS build fails, so check the result directly.
+if ((!DRY_RUN)) && gpu_has_vendor nvidia "$GPU_VENDORS"; then
+    active_driver="$(detect_installed_nvidia_driver || true)"
+    missing_modules=""
+    [[ -z "$active_driver" ]] || missing_modules="$(kernels_missing_nvidia_module)"
+    if [[ -n "$missing_modules" ]]; then
+        while IFS= read -r kernel; do
+            log WARN "No NVIDIA module was found for kernel: $kernel"
+        done <<<"$missing_modules"
+        if nvidia_driver_is_dkms "$active_driver" ||
+            { ((nvidia_driver_selected)) && [[ "$nvidia_action" == "install" ]]; }; then
+            log ERROR "The NVIDIA driver is not ready. Do not reboot into the kernel(s) above yet."
+            log ERROR "Check 'dkms status' and /var/lib/dkms/nvidia/*/build/make.log, run 'sudo pacman -Syu', then rerun module 03."
+            exit 1
+        fi
+        log WARN "$active_driver does not cover these kernels; do not boot them until a matching driver is installed."
     fi
 fi
 

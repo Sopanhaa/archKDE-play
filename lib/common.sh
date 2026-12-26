@@ -516,7 +516,8 @@ detect_installed_nvidia_driver() {
         nvidia-580xx-dkms \
         nvidia-470xx-dkms \
         nvidia-390xx-dkms; do
-        if package_installed "$pkg"; then
+        # Exact match: AUR drivers such as nvidia-580xx-dkms provide "nvidia".
+        if package_installed_exact "$pkg"; then
             printf '%s\n' "$pkg"
             return 0
         fi
@@ -559,6 +560,73 @@ validate_kernel_headers() {
     done
 
     ((${#NVIDIA_MISSING_HEADERS[@]} == 0))
+}
+
+# Print each kernel whose headers would not match its installed version. DKMS
+# cannot build for such a kernel until the system is fully upgraded. Kernels
+# with an unknown version are not reported.
+kernels_with_mismatched_headers() {
+    local kernel kernel_version header_version
+    for kernel in "$@"; do
+        kernel_version="$(package_installed_version "$kernel")"
+        header_version="$(package_installed_version "${kernel}-headers")"
+        if [[ -z "$header_version" ]]; then
+            header_version="$(LC_ALL=C pacman -Si -- "${kernel}-headers" 2>/dev/null |
+                awk '$1 == "Version" && !seen { print $3; seen = 1 }' || true)"
+        fi
+        if [[ -n "$kernel_version" && -n "$header_version" &&
+            "$kernel_version" != "$header_version" ]]; then
+            printf '%s\n' "$kernel"
+        fi
+    done
+}
+
+# Print "kernel version" for every installed kernel without an NVIDIA module.
+# This covers both prebuilt packages and DKMS builds, whose failures do not
+# make pacman fail.
+kernels_missing_nvidia_module() {
+    local modules_dir="${ARCHKDE_MODULES_DIR:-/usr/lib/modules}"
+    local pkgbase_file dir pkgbase
+    for pkgbase_file in "$modules_dir"/*/pkgbase; do
+        [[ -r "$pkgbase_file" ]] || continue
+        # Ignore leftover directories that no installed package owns.
+        pacman -Qo -- "$pkgbase_file" >/dev/null 2>&1 || continue
+        dir="${pkgbase_file%/pkgbase}"
+        IFS= read -r pkgbase <"$pkgbase_file" || [[ -n "$pkgbase" ]] || continue
+        if [[ -z "$(find "$dir" -name 'nvidia.ko*' -print 2>/dev/null)" ]]; then
+            printf '%s %s\n' "$pkgbase" "${dir##*/}"
+        fi
+    done
+}
+
+# Official NVIDIA packages dropped Maxwell, Pascal, Volta, and older GPUs, and
+# a full upgrade can replace the old driver with nvidia-open. Ask first.
+# Returns 1 when the upgrade should not continue.
+confirm_legacy_nvidia_upgrade() {
+    local driver entry support answer legacy=0
+    [[ "${LEGACY_NVIDIA_UPGRADE_CONFIRMED:-0}" != "1" ]] || return 0
+
+    driver="$(detect_installed_nvidia_driver || true)"
+    case "$driver" in
+        nvidia|nvidia-dkms|nvidia-lts) ;;
+        *) return 0 ;;
+    esac
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        support="$(nvidia_architecture_support \
+            "$(classify_nvidia_architecture "${entry%%|*}" "${entry#*|}")")"
+        [[ "$support" == legacy_* ]] && legacy=1
+    done < <(detect_nvidia_gpus "$(detect_system_gpu_info)")
+    ((legacy)) || return 0
+
+    log WARN "Your NVIDIA GPU is not supported by current official Arch drivers, and '$driver' is installed."
+    log WARN "A full upgrade can replace it with nvidia-open, which does not work on this GPU."
+    log WARN "Install the matching legacy driver from the AUR first (nvidia-580xx-dkms for Maxwell/Pascal/Volta)."
+    ((DRY_RUN)) && return 0
+    [[ -t 0 ]] || return 1
+    read -r -p "Continue with the full upgrade anyway? [y/N] " answer || answer=""
+    [[ "$answer" =~ ^[Yy]$ ]] || return 1
+    export LEGACY_NVIDIA_UPGRADE_CONFIRMED=1
 }
 
 # Select the NVIDIA driver action based on architecture support class, any
@@ -639,7 +707,7 @@ show_hardware_summary() {
         hybrid_note=" (hybrid graphics detected)"
     fi
     [[ -n "$gpu" ]] || gpu="Not detected (lspci unavailable or no display controller found)"
-    disk="$(findmnt -no SOURCE / 2>/dev/null || printf unknown)"
+    disk="$(root_block_device || printf unknown)"
     storage="Not detected"
     if command -v lsblk >/dev/null 2>&1 && [[ "$disk" != unknown ]]; then
         storage="$(lsblk -s -npo NAME,TYPE,SIZE,ROTA,MODEL "$disk" 2>/dev/null |
@@ -697,6 +765,39 @@ package_installed() {
     local package="$1"
     command -v pacman >/dev/null 2>&1 || return 1
     pacman -Q "$package" >/dev/null 2>&1
+}
+
+# "pacman -Q name" also succeeds when another package provides that name. Use
+# these helpers when the identity of the installed package matters.
+package_installed_exact() {
+    local info
+    command -v pacman >/dev/null 2>&1 || return 1
+    info="$(pacman -Q "$1" 2>/dev/null)" || return 1
+    [[ "${info%% *}" == "$1" ]]
+}
+
+package_installed_version() {
+    local info
+    info="$(pacman -Q "$1" 2>/dev/null)" || return 0
+    [[ "$info" == "$1 "* ]] || return 0
+    printf '%s\n' "${info#* }"
+}
+
+# Print the block device behind /. Btrfs subvolumes are reported by findmnt as
+# "/dev/sda2[/@]", which lsblk does not accept.
+root_block_device() {
+    local source
+    source="$(findmnt -no SOURCE / 2>/dev/null)" || return 1
+    printf '%s\n' "${source%%\[*}"
+}
+
+# True only when the project itself is the top of a Git checkout, not when it
+# merely sits inside another repository such as a dotfiles-managed home.
+project_is_git_checkout() {
+    local prefix
+    command -v git >/dev/null 2>&1 || return 1
+    prefix="$(git -C "$ROOT_DIR" rev-parse --show-prefix 2>/dev/null)" || return 1
+    [[ -z "$prefix" ]]
 }
 
 install_available_packages() {
@@ -893,6 +994,11 @@ ensure_multilib() {
             return 1
             ;;
     esac
+
+    if ! confirm_legacy_nvidia_upgrade; then
+        log WARN "Upgrade declined; [multilib] was not changed."
+        return 1
+    fi
 
     command -v sudo >/dev/null 2>&1 || {
         log WARN "sudo was not found; [multilib] was not changed."

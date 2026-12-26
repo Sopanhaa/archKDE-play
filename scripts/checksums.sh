@@ -40,7 +40,8 @@ mapfile -t files < <(
 
 tmp="$(mktemp)"
 trap 'rm -f -- "$tmp"' EXIT
-sha256sum -- "${files[@]}" >"$tmp"
+# Text mode keeps the same "hash  file" format on every platform.
+sha256sum --text -- "${files[@]}" >"$tmp"
 
 if ((check)); then
     if [[ ! -f "$TARGET" ]]; then

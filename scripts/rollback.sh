@@ -51,35 +51,45 @@ declare -A backups=()
 declare -a removable=()
 declare -a kept=()
 declare -a already_absent=()
+declare -A created_digests=()
+declare -a created_targets=()
 
+# A file can be tracked more than once (for example, deleted by the user and
+# then recreated). Handle each path once, using its most recent digest.
 while IFS='|' read -r kind target detail source; do
     [[ -n "${kind:-}" ]] || continue
     case "$kind" in
         created)
-            if ! rollback_target_allowed "$target"; then
-                kept+=("$target")
-                log WARN "Refusing to remove a path outside the project scope: $target"
-                continue
-            fi
-            if [[ -L "$target" ]]; then
-                kept+=("$target")
-                log WARN "Refusing to remove a symbolic link: $target"
-            elif [[ ! -e "$target" ]]; then
-                already_absent+=("$target")
-                remove_entries["$target"]=1
-            elif [[ -n "$detail" && "$(file_sha256 "$target")" == "$detail" ]]; then
-                removable+=("$target")
-                remove_entries["$target"]=1
-            else
-                kept+=("$target")
-                log WARN "Keeping modified or user-owned file: $target"
-            fi
+            [[ -n "${created_digests[$target]+set}" ]] || created_targets+=("$target")
+            created_digests["$target"]="$detail"
             ;;
         backup)
             backups["$target"]="${detail:--}"
             ;;
     esac
 done <"$MANIFEST_FILE"
+
+for target in "${created_targets[@]}"; do
+    detail="${created_digests[$target]}"
+    if ! rollback_target_allowed "$target"; then
+        kept+=("$target")
+        log WARN "Refusing to remove a path outside the project scope: $target"
+        continue
+    fi
+    if [[ -L "$target" ]]; then
+        kept+=("$target")
+        log WARN "Refusing to remove a symbolic link: $target"
+    elif [[ ! -e "$target" ]]; then
+        already_absent+=("$target")
+        remove_entries["$target"]=1
+    elif [[ -n "$detail" && "$(file_sha256 "$target")" == "$detail" ]]; then
+        removable+=("$target")
+        remove_entries["$target"]=1
+    else
+        kept+=("$target")
+        log WARN "Keeping modified or user-owned file: $target"
+    fi
+done
 
 if ((${#already_absent[@]})); then
     log INFO "Already absent (cleaning tracking only): ${already_absent[*]}"
@@ -96,17 +106,17 @@ fi
 
 if ((${#removable[@]} == 0)); then
     log INFO "No unchanged project-managed files need to be removed."
-    exit 0
+    ((${#already_absent[@]})) || exit 0
+else
+    printf '\nFiles that will be removed:\n'
+    for target in "${removable[@]}"; do
+        printf '  %s\n' "$target"
+    done
 fi
-
-printf '\nFiles that will be removed:\n'
-for target in "${removable[@]}"; do
-    printf '  %s\n' "$target"
-done
 
 if ((DRY_RUN)); then
     log WARN "Dry run enabled; no files will be removed."
-else
+elif ((${#removable[@]})); then
     [[ -t 0 ]] || die "Rollback requires interactive confirmation."
     read -r -p "Remove these files? [y/N] " answer || answer=""
     [[ "$answer" =~ ^[Yy]$ ]] || die "Rollback cancelled."

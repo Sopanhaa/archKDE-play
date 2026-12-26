@@ -405,5 +405,59 @@ ensure_managed_config "$tmp_dir/new-source" "$tmp_dir/dry-target" >/dev/null
 assert "dry-run does not install managed configuration" test ! -e "$tmp_dir/dry-target"
 DRY_RUN=0
 
+root_device_strips_subvolume() (
+    findmnt() { printf '/dev/nvme0n1p2[/@]\n'; }
+    [[ "$(root_block_device)" == /dev/nvme0n1p2 ]]
+)
+assert "Btrfs subvolume suffix is removed from the root device" root_device_strips_subvolume
+
+git_checkout_detection() (
+    local outer="$tmp_dir/dotfiles"
+    mkdir -p "$outer/share/project"
+    git init -q "$outer" || return 1
+    ! ROOT_DIR="$outer/share/project" project_is_git_checkout || return 1
+    ROOT_DIR="$outer" project_is_git_checkout
+)
+if command -v git >/dev/null 2>&1; then
+    assert "a parent Git repository is not mistaken for the project" git_checkout_detection
+fi
+
+# Run a copy of rollback.sh with the system checks, terminal prompt, and path
+# allowlist stubbed, so only files in the temporary directory are touched.
+run_rollback() {
+    local copy="$tmp_dir/rollback-copy"
+    mkdir -p "$copy/scripts" "$copy/lib"
+    cp "$ROOT_DIR/lib/common.sh" "$copy/lib/"
+    # shellcheck disable=SC2016  # the stub text is expanded by the copy
+    sed -e 's/^check_arch$/:/' -e 's/\[\[ -t 0 \]\] || die.*/:/' \
+        -e '/^source /a rollback_target_allowed() { [[ "$1" == "$ROLLBACK_TEST_DIR"/* ]]; }; sudo() { [[ "$1" == -v ]] || "$@"; }' \
+        "$ROOT_DIR/scripts/rollback.sh" >"$copy/scripts/rollback.sh"
+    ROLLBACK_TEST_DIR="$tmp_dir" MANIFEST_FILE="$tmp_dir/rb-manifest" \
+        bash "$copy/scripts/rollback.sh" "$@" <<<y >/dev/null 2>&1
+}
+rollback_handles_duplicates() {
+    local digest
+    printf 'managed\n' >"$tmp_dir/rb-file"
+    digest="$(file_sha256 "$tmp_dir/rb-file")"
+    printf 'created|%s|%s|s\n' "$tmp_dir/rb-file" old "$tmp_dir/rb-file" "$digest" \
+        "$tmp_dir/rb-file" "$digest" >"$tmp_dir/rb-manifest"
+    run_rollback && [[ ! -e "$tmp_dir/rb-file" && ! -s "$tmp_dir/rb-manifest" ]]
+}
+assert "rollback removes a file tracked more than once" rollback_handles_duplicates
+
+rollback_cleans_absent() {
+    printf 'created|%s|abc|s\nbackup|/etc/x|/y|-\n' "$tmp_dir/rb-gone" >"$tmp_dir/rb-manifest"
+    run_rollback --dry-run && grep -q '^created' "$tmp_dir/rb-manifest" || return 1
+    run_rollback && [[ "$(<"$tmp_dir/rb-manifest")" == 'backup|/etc/x|/y|-' ]]
+}
+assert "rollback stops tracking files that are already gone" rollback_cleans_absent
+
+rollback_keeps_modified() {
+    printf 'user edit\n' >"$tmp_dir/rb-file"
+    printf 'created|%s|abc|s\n' "$tmp_dir/rb-file" >"$tmp_dir/rb-manifest"
+    run_rollback && [[ -e "$tmp_dir/rb-file" && -s "$tmp_dir/rb-manifest" ]]
+}
+assert "rollback keeps modified files" rollback_keeps_modified
+
 printf '\n%d tests, %d failures\n' "$tests_run" "$tests_failed"
 ((tests_failed == 0))
